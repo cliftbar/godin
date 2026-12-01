@@ -47,9 +47,12 @@ jobs:
         run: |
           echo "$REGISTRY_TOKEN" | docker login git.cliftbar.site -u "${{ gitea.repository_owner }}" --password-stdin
           tag=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_.-' '-')
+          # The registry (Gitea on Longhorn) can be slower to accept a big layer than the client
+          # waits; pushes resume (layers already there are skipped), so retry.
+          push() { for i in 1 2 3 4; do docker push "$1" && return 0; echo "push failed (attempt $i), retrying"; sleep 15; done; return 1; }
           for t in "${{ gitea.sha }}" "$tag"; do
             docker tag "$IMAGE:build" "$IMAGE:$t"
-            docker push "$IMAGE:$t"
+            push "$IMAGE:$t"
           done
 
       - name: Deploy to prod

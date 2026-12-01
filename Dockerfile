@@ -68,8 +68,8 @@ ENV QT_QPA_PLATFORM=offscreen \
     ODIN_SITE_DIR=/workspace/site-checkout
 
 # Activate the env for every command: conda-forge's qgis, gdal and proj set PYTHONPATH and their data
-# paths in activation scripts, so putting the env on PATH isn't enough. exec keeps signals working.
-RUN printf '#!/bin/sh\n. /opt/conda/etc/profile.d/conda.sh\nconda activate odin\nexec "$@"\n' > /usr/local/bin/odin-env \
+# paths in activation scripts (bash: qgis's uses [[ ]]), so PATH alone isn't enough. exec keeps signals.
+RUN printf '#!/bin/bash\n. /opt/conda/etc/profile.d/conda.sh\nconda activate odin\nexec "$@"\n' > /usr/local/bin/odin-env \
     && chmod 755 /usr/local/bin/odin-env
 ENTRYPOINT ["tini", "--", "/usr/local/bin/odin-env"]
 
