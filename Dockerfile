@@ -16,6 +16,22 @@ RUN go vet ./db/... ./cmd/rss/... ./hurricane/... \
     && CGO_ENABLED=0 go build -trimpath -o /out/godin ./cmd/odin \
     && CGO_ENABLED=0 go build -trimpath -o /out/rss ./cmd/rss
 
+# ── Conda env, split for the registry ─────────────────────────────────────────────────────────────────
+# Built once here, then copied into the runtime in several layers: one ~3.4 GB layer takes the registry
+# longer to accept than the client waits. The pieces land at the same paths, so the env is unchanged.
+FROM condaforge/miniforge3:26.9.4-0@sha256:63d72eadf0ab73ee63bad8f5cfdfe1754530415b4aeba99e466e9a6f77ceec95 AS env
+COPY requirements/conda.yml /tmp/conda.yml
+RUN mamba env create --quiet --file /tmp/conda.yml \
+    && mamba clean --all --yes --quiet \
+    && E=/opt/conda/envs/odin \
+    && rm -rf $E/share/doc $E/share/man \
+    && find $E -name '*.a' -delete \
+    && mkdir -p /split/python/lib /split/llvm/lib /split/qt/lib /split/share \
+    && mv $E/lib/python3.11 /split/python/lib/ \
+    && mv $E/lib/libLLVM* $E/lib/libclang* /split/llvm/lib/ \
+    && mv $E/lib/libQt* $E/lib/libqgis* /split/qt/lib/ \
+    && mv $E/share /split/share/
+
 # ── Runtime ───────────────────────────────────────────────────────────────────────────────────────────
 FROM condaforge/miniforge3:26.9.4-0@sha256:63d72eadf0ab73ee63bad8f5cfdfe1754530415b4aeba99e466e9a6f77ceec95
 
@@ -30,9 +46,12 @@ RUN apt-get update \
     && apt-get install -y /tmp/hugo.deb \
     && rm -rf /tmp/hugo.deb /var/lib/apt/lists/*
 
-COPY requirements/conda.yml /tmp/conda.yml
-RUN mamba env create --quiet --file /tmp/conda.yml \
-    && mamba clean --all --yes --quiet
+# The env in pieces (see the env stage), the rest last.
+COPY --from=env /split/python/ /opt/conda/envs/odin/
+COPY --from=env /split/llvm/ /opt/conda/envs/odin/
+COPY --from=env /split/qt/ /opt/conda/envs/odin/
+COPY --from=env /split/share/ /opt/conda/envs/odin/
+COPY --from=env /opt/conda/envs/odin/ /opt/conda/envs/odin/
 
 WORKDIR /workspace
 COPY --from=go /out/godin /out/rss ./bin/
