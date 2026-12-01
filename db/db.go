@@ -21,6 +21,9 @@ import (
 	"github.com/pressly/goose/v3/lock"
 )
 
+// versionTable records applied migrations. public exists in every database, before odin's schema does.
+const versionTable = "public.goose_db_version"
+
 //go:embed migrations/*.sql
 var embedded embed.FS
 
@@ -52,7 +55,11 @@ func provider(d *sql.DB) (*goose.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return goose.NewProvider(goose.DialectPostgres, d, fsys, goose.WithSessionLocker(locker))
+	// Schema-qualified: unqualified, goose's table would follow search_path ("$user", public), landing
+	// in public before migration 1 creates schema odin and in odin after it, so a second run would
+	// miss the first run's history.
+	return goose.NewProvider(goose.DialectPostgres, d, fsys,
+		goose.WithSessionLocker(locker), goose.WithTableName(versionTable))
 }
 
 // Migrate applies any pending migrations, then refuses to continue if the database is at a version
