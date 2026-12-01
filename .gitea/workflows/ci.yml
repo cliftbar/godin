@@ -1,8 +1,9 @@
 # CI for odin on the homelab runners (homelab wiki/how-to/ci-runners.md, wiki/how-to/odin.md).
 #
 #   every push and PR    build the image (Go vet + tests run in its build stage) and smoke-test it
-#   push to main         also push git.cliftbar.site/cliftbar-private/odin:<sha> and :main and point the
-#                        prod CronJob at :<sha> (the next hourly run uses it)
+#   every push           also push git.cliftbar.site/cliftbar-private/odin:<sha> and :<branch> (dev runs
+#                        branch images)
+#   push to main         also point the prod CronJob at :<sha> (the next hourly run uses it)
 #
 # Pushes that only change generated pages (the hourly run's "auto build of ..." commits) are skipped.
 #
@@ -39,15 +40,17 @@ jobs:
           '
 
       - name: Push
-        if: gitea.event_name == 'push' && gitea.ref == 'refs/heads/main'
+        if: gitea.event_name == 'push'
         env:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          BRANCH: ${{ gitea.ref_name }}
         run: |
           echo "$REGISTRY_TOKEN" | docker login git.cliftbar.site -u "${{ gitea.repository_owner }}" --password-stdin
-          docker tag "$IMAGE:build" "$IMAGE:${{ gitea.sha }}"
-          docker tag "$IMAGE:build" "$IMAGE:main"
-          docker push "$IMAGE:${{ gitea.sha }}"
-          docker push "$IMAGE:main"
+          tag=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_.-' '-')
+          for t in "${{ gitea.sha }}" "$tag"; do
+            docker tag "$IMAGE:build" "$IMAGE:$t"
+            docker push "$IMAGE:$t"
+          done
 
       - name: Deploy to prod
         if: gitea.event_name == 'push' && gitea.ref == 'refs/heads/main'
