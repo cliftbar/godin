@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   build:
+    # Gitea also reads .github/workflows; this only runs on GitHub (the mirror).
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +45,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
