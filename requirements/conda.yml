@@ -1,11 +1,12 @@
+# odin's Python environment, pinned to what ran on the old Nomad host (2026-11-30). conda-forge only.
 name: odin
 channels:
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.11
-  - google-cloud-storage
-  - qgis
-  - google-cloud-firestore
-  - sqlalchemy
-prefix: /Users/cameronbarclift/opt/miniconda3/envs/odin
+  - python=3.11.14
+  - qgis=3.44.3
+  - gdal=3.11.4
+  - proj=9.6.2
+  - sqlalchemy=2.0.44
+  - psycopg2=2.9.10
+  - google-cloud-storage=3.4.1

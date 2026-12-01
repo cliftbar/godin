@@ -1,0 +1,74 @@
+# CI for odin on the homelab runners (homelab wiki/how-to/ci-runners.md, wiki/how-to/odin.md).
+#
+#   every push and PR    build the image (Go vet + tests run in its build stage) and smoke-test it
+#   every push           also push git.cliftbar.site/cliftbar-private/odin:<sha> and :<branch> (dev runs
+#                        branch images)
+#   push to main         also point the prod CronJob at :<sha> (the next hourly run uses it)
+#
+# Pushes that only change generated pages (the hourly run's "auto build of ..." commits) are skipped.
+#
+# Secrets: REGISTRY_TOKEN (user-level, set by homelab ci-runners.yml); KUBE_SERVER, KUBE_CA (base64),
+# KUBE_TOKEN (repo-level, set by homelab odin.yml: a ServiceAccount that can only read and patch the
+# odin CronJob).
+name: ci
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["ssg/content/**", "ssg/public/**"]
+  pull_request:
+    paths-ignore: ["ssg/content/**", "ssg/public/**"]
+
+jobs:
+  build:
+    runs-on: docker
+    env:
+      IMAGE: git.cliftbar.site/cliftbar-private/odin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Build
+        run: docker build --build-arg VERSION="main-${GITHUB_SHA::7}" -t "$IMAGE:build" .
+
+      - name: Smoke test (binaries, Python imports, Hugo; no network or database)
+        run: |
+          docker run --rm "$IMAGE:build" sh -c '
+            set -e
+            ./bin/rss help 2>&1 | grep -q "usage: rss"
+            ./bin/godin -h 2>&1 | grep -q "stormID"
+            hugo version
+            cd scripts && python -c "import qgis.core, sqlalchemy, psycopg2, google.cloud.storage; import godin_local; print(\"imports ok\")"
+          '
+
+      - name: Push
+        if: gitea.event_name == 'push'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          BRANCH: ${{ gitea.ref_name }}
+        run: |
+          echo "$REGISTRY_TOKEN" | docker login git.cliftbar.site -u "${{ gitea.repository_owner }}" --password-stdin
+          tag=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_.-' '-')
+          # The registry (Gitea on Longhorn) can be slower to accept a big layer than the client
+          # waits; pushes resume (layers already there are skipped), so retry.
+          push() { for i in 1 2 3 4; do docker push "$1" && return 0; echo "push failed (attempt $i), retrying"; sleep 15; done; return 1; }
+          for t in "${{ gitea.sha }}" "$tag"; do
+            docker tag "$IMAGE:build" "$IMAGE:$t"
+            push "$IMAGE:$t"
+          done
+
+      - name: Deploy to prod
+        if: gitea.event_name == 'push' && gitea.ref == 'refs/heads/main'
+        env:
+          KUBE_SERVER: ${{ secrets.KUBE_SERVER }}
+          KUBE_CA: ${{ secrets.KUBE_CA }}
+          KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$KUBE_TOKEN" ]; then echo "no deploy credentials yet (homelab odin.yml sets them): skipping"; exit 0; fi
+          printf '%s' "$KUBE_CA" | base64 -d > /tmp/kube-ca.crt
+          api="$KUBE_SERVER/apis/batch/v1/namespaces/odin/cronjobs/odin"
+          kube() { curl --fail-with-body -sS --cacert /tmp/kube-ca.crt -H "Authorization: Bearer $KUBE_TOKEN" "$@"; }
+          kube -X PATCH -H 'Content-Type: application/strategic-merge-patch+json' "$api" \
+            -d "{\"spec\":{\"jobTemplate\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"odin\",\"image\":\"$IMAGE:${{ gitea.sha }}\"}]}}}}}}" > /dev/null
+          now=$(kube "$api" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"])')
+          echo "CronJob now runs $now"
+          [ "$now" = "$IMAGE:${{ gitea.sha }}" ]

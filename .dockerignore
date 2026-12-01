@@ -1,4 +1,15 @@
 .git
 .github
+.gitea
 sample
-ssg/themes/*
+ssg
+data
+bin
+site-checkout
+scripts/wasmTest
+scripts/henri2025
+**/__pycache__
+**/.venv
+*.env
+db.json
+gcp-credentials.json
