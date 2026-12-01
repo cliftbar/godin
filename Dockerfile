@@ -52,7 +52,7 @@ ENV QT_QPA_PLATFORM=offscreen \
 # paths in activation scripts, so putting the env on PATH isn't enough. exec keeps signals working.
 RUN printf '#!/bin/sh\n. /opt/conda/etc/profile.d/conda.sh\nconda activate odin\nexec "$@"\n' > /usr/local/bin/odin-env \
     && chmod 755 /usr/local/bin/odin-env
-ENTRYPOINT ["/usr/local/bin/odin-env"]
+ENTRYPOINT ["tini", "--", "/usr/local/bin/odin-env"]
 
 ARG VERSION=dev
 ENV ODIN_VERSION=$VERSION
