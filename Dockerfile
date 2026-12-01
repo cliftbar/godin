@@ -45,9 +45,14 @@ RUN mkdir -p data site-checkout && chown -R 1000:1000 /workspace
 # Headless Qt for QGIS (no X server).
 ENV QT_QPA_PLATFORM=offscreen \
     GOOGLE_APPLICATION_CREDENTIALS=/workspace/gcp-credentials.json \
-    PATH=/opt/conda/envs/odin/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     ODIN_SITE_DIR=/workspace/site-checkout
+
+# Activate the env for every command: conda-forge's qgis, gdal and proj set PYTHONPATH and their data
+# paths in activation scripts, so putting the env on PATH isn't enough. exec keeps signals working.
+RUN printf '#!/bin/sh\n. /opt/conda/etc/profile.d/conda.sh\nconda activate odin\nexec "$@"\n' > /usr/local/bin/odin-env \
+    && chmod 755 /usr/local/bin/odin-env
+ENTRYPOINT ["/usr/local/bin/odin-env"]
 
 ARG VERSION=dev
 ENV ODIN_VERSION=$VERSION
