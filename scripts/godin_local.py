@@ -1,9 +1,23 @@
-import importlib
+"""odin's hourly run: ingest new NHC advisories, model and render each pending storm, update its site page.
 
+    python scripts/godin_local.py                  ingest the feed, process pending advisories
+    python scripts/godin_local.py --replay al092026 mark a storm's latest advisory unprocessed, then run
+    python scripts/godin_local.py --year 2025       re-render a whole season (al01..al<N>), no feed
+
+Configuration (environment):
+    DATABASE_URL          odin's database (bin/rss owns the schema and migrates it first)
+    ODIN_PUBLISH          1: upload to GCS and push the site pages to git. Default 0: render only (dev)
+    ODIN_SITE_DIR         where the site repo is checked out for page updates (default ./site-checkout)
+    ODIN_GIT_REMOTE       the site repo to clone and push (default: the Gitea repo over HTTPS)
+    ODIN_GIT_SSH_KEY      private key file for an ssh:// remote (a deploy key with write access)
+    ODIN_GIT_KNOWN_HOSTS  known_hosts file for that remote (pinned host key)
+    GOOGLE_APPLICATION_CREDENTIALS  GCS service account (only when publishing)
+"""
+import argparse
 import datetime
-import json
 import os
 import subprocess
+import sys
 import time
 
 from subprocess import CompletedProcess
@@ -13,63 +27,72 @@ from pathlib import Path
 from sqlalchemy import Engine, create_engine, Connection, text, CursorResult
 
 import qgis_layout_exporter
-from event_uploader import upload_event
+
+PUBLISH: bool = os.getenv("ODIN_PUBLISH", "0") == "1"
+SITE_DIR: Path = Path(os.getenv("ODIN_SITE_DIR", "site-checkout")).absolute()
+GIT_REMOTE: str = os.getenv("ODIN_GIT_REMOTE", "https://git.cliftbar.site/cliftbar/godin.git")
+GIT_AUTHOR_NAME: str = os.getenv("ODIN_GIT_AUTHOR_NAME", "cliftbar")
+GIT_AUTHOR_EMAIL: str = os.getenv("ODIN_GIT_AUTHOR_EMAIL", "cwbarclift@gmail.com")
+
+
+def run(cmd: List[str], cwd: Path = None, env: Dict[str, str] = None) -> str:
+    """Run a command, print its output, fail the run if it fails."""
+    proc: CompletedProcess = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out: str = str(proc.stdout, "utf-8")
+    print(out, end="" if out.endswith("\n") or not out else "\n")
+    proc.check_returncode()
+    return out
+
+
+def git_env() -> Dict[str, str]:
+    env: Dict[str, str] = dict(os.environ)
+    key: str = os.getenv("ODIN_GIT_SSH_KEY", "")
+    if key:
+        known: str = os.getenv("ODIN_GIT_KNOWN_HOSTS", "")
+        hosts: str = f"-o UserKnownHostsFile={known} -o StrictHostKeyChecking=yes" if known else "-o StrictHostKeyChecking=accept-new"
+        env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes {hosts}"
+    env.update(GIT_AUTHOR_NAME=GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL=GIT_AUTHOR_EMAIL,
+               GIT_COMMITTER_NAME=GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL=GIT_AUTHOR_EMAIL)
+    return env
+
+
+def engine_from_env() -> Engine:
+    url: str = os.getenv("DATABASE_URL", "")
+    if not url:
+        sys.exit("DATABASE_URL is not set")
+    return create_engine(url.replace("postgresql://", "postgresql+psycopg2://", 1))
 
 
 ## Git
 def git_setup():
-    proc = subprocess.run(["git", "config", "--global", "init.defaultBranch", "main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "config", "--global", "user.email", "cwbarclift@gmail.com"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "config", "--global", "user.name", "cliftbar"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "init"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    # proc = subprocess.run(["git", "checkout", "origin/main"], stdout=subprocess.PIPE)
-    # print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "checkout", "-b", "main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "status"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "remote", "add", "origin", f"https://cliftbar:{os.getenv('GHT')}@github.com/cliftbar/godin.git"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-
-    proc = subprocess.run(["git", "fetch", "--depth", "1", "origin", "main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "reset", "--hard", "origin/main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "pull", "origin", "main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "submodule", "add", "--depth", "1", "https://github.com/theNewDynamic/gohugo-theme-ananke.git themes/ananke"], cwd="ssg/themes", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
+    """Fresh shallow clone of the site repo (with the Hugo theme) into SITE_DIR."""
+    if (SITE_DIR / ".git").exists():
+        run(["git", "fetch", "--depth", "1", "origin", "main"], cwd=SITE_DIR, env=git_env())
+        run(["git", "reset", "--hard", "origin/main"], cwd=SITE_DIR, env=git_env())
+        run(["git", "submodule", "update", "--init", "--depth", "1"], cwd=SITE_DIR, env=git_env())
+        return
+    run(["git", "clone", "--depth", "1", "--branch", "main", "--recurse-submodules", "--shallow-submodules",
+         GIT_REMOTE, str(SITE_DIR)], env=git_env())
 
 
 def git_push(storms: List[str]):
-    print("git push begins")
-    proc = subprocess.run(["git", "status"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "add", "ssg/content/*"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    # proc = subprocess.run(["git", "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    # print(str(proc.stdout, "utf-8"))
-    # proc = subprocess.run(["git", "commit", "-m", f'"auto build of {", ".join(storms)}"'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    proc = subprocess.run(["git", "commit", "-m", f'"auto build of {", ".join(storms)}"'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "push", "--set-upstream", "origin", "main"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
-    proc = subprocess.run(["git", "status"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(str(proc.stdout, "utf-8"))
+    """Commit changed pages and push. Fails the run (before advisories are marked processed) on error."""
+    run(["git", "add", "ssg/content"], cwd=SITE_DIR)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=SITE_DIR).returncode == 0:
+        print("no page changes to push")
+        return
+    run(["git", "commit", "-q", "-m", f"auto build of {', '.join(storms)}"], cwd=SITE_DIR, env=git_env())
+    run(["git", "push", "origin", "HEAD:main"], cwd=SITE_DIR, env=git_env())
 
 
 # Hugo
 def create_update_ssg(storm_id: str, storm_name: str, storm_year: int, res: int, file_ts: str, draft: bool = True, ssg_data: Dict = None):
     storm_ssg_name: str = f"{storm_id}_{storm_name.lower()}{storm_year}.md"
-    post_path: Path = Path(f"ssg/content/hurricane/{storm_year}/{storm_ssg_name}")
+    post_path: Path = SITE_DIR / "ssg" / "content" / "hurricane" / str(storm_year) / storm_ssg_name
     ssg_data = {} if ssg_data is None else ssg_data
 
     if not post_path.exists():
-        current_env = os.environ
+        current_env = dict(os.environ)
         current_env["HUGO_HURRICANE_RES"] = str(res)
         current_env["HUGO_HURRICANE_TS"] = file_ts
         current_env["HUGO_HURRICANE_ADV_NUM"] = str(ssg_data.get("adv_number", "-1"))
@@ -81,7 +104,7 @@ def create_update_ssg(storm_id: str, storm_name: str, storm_year: int, res: int,
 
         hugo_proc: CompletedProcess[Any] = subprocess.run(
             ["hugo", "new", "-v", f"hurricane/{storm_year}/{storm_ssg_name}"],
-            cwd=f"{os.getcwd()}/ssg",
+            cwd=SITE_DIR / "ssg", env=current_env,
             stdout=subprocess.PIPE
         )
         print(f"hugo stdout: {hugo_proc.stdout}")
@@ -159,7 +182,7 @@ def run_model(storm_id: str, resolution: int, include_forecasts: bool = False) -
 
 
 # Single Storm Coordination
-def godin_storm(storm_id: str, resolution: int = 100, include_forecasts: bool = False, ssg_draft: bool = True, ssg_data: Dict = None, do_uploads: bool = True) -> str:
+def godin_storm(storm_id: str, resolution: int = 100, include_forecasts: bool = False, ssg_draft: bool = True, ssg_data: Dict = None) -> str:
     print(f"running {storm_id}")
     year: int = int(storm_id[-4:])
 
@@ -196,112 +219,117 @@ def godin_storm(storm_id: str, resolution: int = 100, include_forecasts: bool = 
     hurricane_raster_ts: str = hurricane_raster_path.stem.split("_")[-1]
     print(f"Raster completed: {time.time() - raster_start}s")
 
-    if do_uploads:
+    if PUBLISH:
+        from event_uploader import upload_event  # google-cloud-storage, only needed when publishing
         upload_start: float = time.time()
         upload_event(hurricane_raster_path.name)
         print(f"Upload completed: {time.time() - upload_start}s")
+    else:
+        print("ODIN_PUBLISH is off: not uploading to GCS")
 
-        ssg_start: float = time.time()
-        create_update_ssg(storm_id, name, year, resolution, hurricane_raster_ts, ssg_draft, ssg_data)
-        print(f"SSG completed: {time.time() - ssg_start}s")
+    ssg_start: float = time.time()
+    create_update_ssg(storm_id, name, year, resolution, hurricane_raster_ts, ssg_draft, ssg_data)
+    print(f"SSG completed: {time.time() - ssg_start}s")
 
     # print("godin storm finished\n")
     return name
 
 
 # Multi Storm Coordination
-def godin_year(do_git: bool = False):
-    year: int = 2025
-    storm_count: int = 10
-
-    if do_git:
-        git_setup_start: float = time.time()
-        git_setup()
-        print(f"git_setup completed: {time.time() - git_setup_start}s")
-
+def godin_year(year: int, storm_count: int):
+    """Re-render a whole season (al01<year> .. al<storm_count><year>) and push the pages."""
+    git_setup()
     storms: list = []
     resolution: int = 100
     for i in range(1, storm_count + 1):
         storm: str = f"al{i:02d}{year}"
         storms.append(storm)
-
         godin_storm(storm, resolution, include_forecasts=False, ssg_draft=False)
-
         print(f"{storm} finished, {i} out of {storm_count} for year {year}")
 
-    if do_git:
-        git_push_start: float = time.time()
-        git_push(storms)
-        print(f"git_push_start completed: {time.time() - git_push_start}s")
+    if PUBLISH:
+        git_push([str(year)])
 
 
-def nhc_adv_rss():
-    rss_binary: Path = Path(".", "bin", "rss")
-
+def nhc_adv_rss(migrate_only: bool = False):
+    """bin/rss migrates the schema, then (unless migrate_only) ingests the feed."""
     start_time: float = time.time()
-    rss_proc: CompletedProcess[Any] = subprocess.run(["./"+str(rss_binary)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    rss_proc_out: str = str(rss_proc.stdout, "utf-8")
-    print(rss_proc_out)
-    rss_proc.check_returncode()
-    end_time: float = time.time()
-
-    print(f"rss took {end_time - start_time}s")
+    run(["./bin/rss"] + (["migrate"] if migrate_only else []))
+    print(f"rss took {time.time() - start_time}s")
 
 
-def generate_pending_adv(do_rss: bool = True, do_git: bool = False, do_uploads: bool = True):
+PENDING_SQL = """
+WITH g AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY storm_id ORDER BY adv_num DESC) AS rn FROM odin.nhc_rss)
+SELECT * FROM g WHERE NOT processed AND rn = 1
+"""
+
+
+def replay(engine: Engine, storm_id: str):
+    """Mark a storm's latest advisory unprocessed, so this run processes it again (dev, off-season)."""
+    with engine.begin() as conn:
+        res = conn.execute(text("""
+            UPDATE odin.nhc_rss SET processed = FALSE
+            WHERE id = (SELECT id FROM odin.nhc_rss WHERE storm_id = :storm_id ORDER BY adv_num DESC LIMIT 1)
+        """), {"storm_id": storm_id.lower()})
+    if res.rowcount != 1:
+        sys.exit(f"no advisories for {storm_id} in odin.nhc_rss")
+    print(f"replaying {storm_id}")
+
+
+def generate_pending_adv(do_rss: bool = True, replay_storm: str = None):
     cloud_run_start: float = time.time()
 
-    if do_rss:
-        nhc_adv_rss()
+    nhc_adv_rss(migrate_only=not do_rss)
 
-    with Path("scripts/db.json").open(mode="r") as fi:
-        conf: dict[str, Any] = json.load(fi)
-        host: str = conf["host"]
-        port: int = conf["port"]
-        username: str = conf["username"]
-        password: str = conf["password"]
-
-    engine: Engine = create_engine(f"postgresql://{username}:{password}@{host}:{port}/postgres")
+    engine: Engine = engine_from_env()
+    if replay_storm:
+        replay(engine, replay_storm)
 
     pending_storms_start: float = time.time()
     conn: Connection
     with engine.begin() as conn:
-        res: CursorResult[Any] = conn.execute(text("""WITH g AS (SELECT *, ROW_NUMBER() OVER(PARTITION BY storm_id ORDER BY adv_num DESC) AS rn FROM odin.nhc_rss) SELECT * FROM g WHERE NOT processed AND rn = 1 --LIMIT 1"""))
+        res: CursorResult[Any] = conn.execute(text(PENDING_SQL))
         pending_storms = {r["storm_id"]: r["parsed"] for r in res.mappings().all()}
-    print(f"pending_storms completed: {time.time() - pending_storms_start}s")
+    print(f"{len(pending_storms)} pending storm(s): {time.time() - pending_storms_start}s")
+    if not pending_storms:
+        return
 
-    if do_git:
-        git_setup_start: float = time.time()
-        git_setup()
-        print(f"git_setup completed: {time.time() - git_setup_start}s")
+    git_setup()
 
     for storm_id, storm in pending_storms.items():
         godin_storm_start: float = time.time()
-        godin_storm(storm["storm_id"], 100, include_forecasts=True, ssg_draft=False, ssg_data=storm, do_uploads=do_uploads)
+        godin_storm(storm["storm_id"], 100, include_forecasts=True, ssg_draft=False, ssg_data=storm)
         print(f"godin_storm for {storm_id} completed: {time.time() - godin_storm_start}s")
 
-    if do_git:
+    if PUBLISH:
         git_push_start: float = time.time()
         git_push([v["name"] for k, v in pending_storms.items()])
-        print(f"git_push_start completed: {time.time() - git_push_start}s")
+        print(f"git_push completed: {time.time() - git_push_start}s")
+    else:
+        print(f"ODIN_PUBLISH is off: pages updated in {SITE_DIR}, not pushed")
 
-    for storm_id, storm in pending_storms.items():
-        with engine.begin() as conn:
-            conn.execute(text(f"UPDATE odin.nhc_rss SET processed = True WHERE storm_id = '{storm['storm_id']}' AND adv_num = {storm['adv_number']}"))
-            print(f"pending_storms completed: {time.time() - pending_storms_start}s")
+    with engine.begin() as conn:
+        for storm_id, storm in pending_storms.items():
+            conn.execute(text("UPDATE odin.nhc_rss SET processed = TRUE WHERE storm_id = :storm_id AND adv_num = :adv_num"),
+                         {"storm_id": storm["storm_id"], "adv_num": storm["adv_number"]})
+    print(f"marked {len(pending_storms)} advisory(ies) processed")
 
     print(f"adv gen completed: {time.time() - cloud_run_start}s")
 
 
 def main():
-    # storm: str = "al022020"
-    # storm: str = "al122021"
-    # storm: str = "al172021":
-    # storm: str = "al182021"
-    # godin_storm(storm, 10, True)
-    # godin_year()
-    generate_pending_adv(do_rss = True, do_git=True, do_uploads=True)
-    godin_year(True)
+    parser = argparse.ArgumentParser(description="odin: ingest NHC advisories, model, render, update the site")
+    parser.add_argument("--replay", metavar="STORM_ID", help="reprocess this storm's latest advisory (e.g. al092026)")
+    parser.add_argument("--no-rss", action="store_true", help="don't read the feed (still migrates)")
+    parser.add_argument("--year", type=int, help="re-render a whole season instead of pending advisories")
+    parser.add_argument("--storm-count", type=int, default=10, help="with --year: storms al01..alN")
+    args = parser.parse_args()
+
+    print(f"odin: publish={'on' if PUBLISH else 'off'}, site checkout {SITE_DIR}")
+    if args.year:
+        godin_year(args.year, args.storm_count)
+    else:
+        generate_pending_adv(do_rss=not args.no_rss and not args.replay, replay_storm=args.replay)
 
 
 if __name__ == "__main__":

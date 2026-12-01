@@ -1,63 +1,52 @@
-FROM ubuntu:latest
+# odin's runtime image: the Go model and RSS ingester, QGIS (conda) for map renders, Hugo for site pages.
+# Everything pinned: base images by digest, conda packages to the versions that ran on the old Nomad host
+# (2026-11-30), Hugo by checksum.
+
+# ── Go binaries ───────────────────────────────────────────────────────────────────────────────────────
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY db ./db
+COPY hurricane ./hurricane
+COPY utilities ./utilities
+RUN go vet ./db/... ./cmd/rss/... ./hurricane/... \
+    && go test ./hurricane/... ./utilities/... \
+    && CGO_ENABLED=0 go build -trimpath -o /out/godin ./cmd/odin \
+    && CGO_ENABLED=0 go build -trimpath -o /out/rss ./cmd/rss
+
+# ── Runtime ───────────────────────────────────────────────────────────────────────────────────────────
+FROM condaforge/miniforge3:26.9.4-0@sha256:63d72eadf0ab73ee63bad8f5cfdfe1754530415b4aeba99e466e9a6f77ceec95
+
+ARG HUGO_VERSION=0.88.1
+ARG HUGO_SHA256=865ab9a930e0a9e4957e7dbfdf91c32847324f022e33271b5661d5717600bc2b
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git openssh-client ca-certificates wget \
+         libgl1 libegl1 libglx-mesa0 libxkbcommon0 fontconfig \
+    && wget -q -O /tmp/hugo.deb "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_extended_${HUGO_VERSION}_Linux-64bit.deb" \
+    && echo "${HUGO_SHA256}  /tmp/hugo.deb" | sha256sum -c - \
+    && apt-get install -y /tmp/hugo.deb \
+    && rm -rf /tmp/hugo.deb /var/lib/apt/lists/*
+
+COPY requirements/conda.yml /tmp/conda.yml
+RUN mamba env create --quiet --file /tmp/conda.yml \
+    && mamba clean --all --yes --quiet
 
 WORKDIR /workspace
+COPY --from=go /out/godin /out/rss ./bin/
+COPY qgis ./qgis
+COPY scripts ./scripts
 
-ENV HUGO_VERSION='0.88.1'
-ENV HUGO_NAME="hugo_extended_${HUGO_VERSION}_Linux-64bit"
-ENV HUGO_URL="https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/${HUGO_NAME}.deb"
-ENV BUILD_DEPS="wget"
+# Headless Qt for QGIS (no X server).
+ENV QT_QPA_PLATFORM=offscreen \
+    GOOGLE_APPLICATION_CREDENTIALS=/workspace/gcp-credentials.json \
+    PATH=/opt/conda/envs/odin/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    ODIN_SITE_DIR=/workspace/site-checkout
 
-ENV BASH_ENV=~/.bashrc
+ARG VERSION=dev
+ENV ODIN_VERSION=$VERSION
 
-ENV GOPATH /go
-ENV PATH $GOPATH/bin:/usr/local/go/bin:$PATH
-
-ENV PATH=/root/miniconda3/bin:${PATH}
-ENV PATH /opt/conda/bin:$PATH
-
-ENV QT_QPA_PLATFORM=webgl
-ENV GOOGLE_APPLICATION_CREDENTIALS=/workspace/gcp-credentials.json
-ENV DISPLAY=:1
-
-RUN apt update \
-    && apt install -y wget git libgl1 libglx-mesa0 tar xvfb libxkbcommon-x11-0 libxcb-xinerama0 \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN wget -P /tmp https://dl.google.com/go/go1.16.8.linux-amd64.tar.gz \
-    && tar -C /usr/local -xzf /tmp/go1.16.8.linux-amd64.tar.gz \
-    && rm /tmp/go1.16.8.linux-amd64.tar.gz
-
-
-RUN mkdir -p "$GOPATH/src" "$GOPATH/bin" && chmod -R 777 "$GOPATH"
-
-RUN wget "${HUGO_URL}" && \
-    apt install "./${HUGO_NAME}.deb" && \
-    rm -rf "./${HUGO_NAME}.deb" "${HUGO_NAME}"
-
-RUN wget https://repo.continuum.io/miniconda/Miniconda3-latest-Linux-x86_64.sh
-
-RUN bash Miniconda3-latest-Linux-x86_64.sh -b \
-    && rm Miniconda3-latest-Linux-x86_64.sh
-
-RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
-RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
-RUN conda update -y conda
-
-COPY requirements ./requirements
-
-RUN conda env create --file requirements/conda.yml \
-    && conda clean --all --yes --quiet
-
-SHELL ["conda", "run", "-n", "odin", "/bin/bash", "-c"]
-
-ENV CONDA_DEFAULT_ENV=odin
-RUN conda init bash \
-  && echo 'conda activate odin' >> ~/.bashrc
-
-RUN python requirements/builder.py
-
-COPY . .
-
-ENV GOOS=linux
-RUN python requirements/builder.py
-CMD xvfb-run --server-args=":1 -screen 0 1920x1080x24" export DISPLAY=:1 && python -u scripts/godin_local.py
+CMD ["python", "scripts/godin_local.py"]

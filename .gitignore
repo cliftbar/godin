@@ -19,3 +19,4 @@ ssg/resources/_gen/*
 *.env
 db.json
 gcp-credentials.json
+site-checkout/

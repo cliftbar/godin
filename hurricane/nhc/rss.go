@@ -1,40 +1,27 @@
 package nhc
 
 import (
-	"cloud.google.com/go/firestore"
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/jmoiron/sqlx"
-	_ "github.com/lib/pq"
-	"github.com/mmcdole/gofeed"
-	"io/ioutil"
 	"log"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jmoiron/sqlx"
+	"github.com/mmcdole/gofeed"
 )
+
+// FeedURL is the NHC Atlantic feed.
+const FeedURL = "https://www.nhc.noaa.gov/index-at.xml"
 
 const mphToKts = 0.868976
 
 var publicAdvRegex = regexp.MustCompile(`^(?:(?:Post-)?Tropical (?:Storm|Depression|Cyclone)|Hurricane) (.*) Public Advisory Number (.*)`)
 var publicAdvRegexOfDoom = regexp.MustCompile(`(?s)(?:.*)(AL[0-9][0-9][0-9][0-9][0-9][0-9])(?s:.*)SUMMARY.*LOCATION\.\.\.([0-9]?[0-9]?[0-9]?\.[0-9]?[0-9]?)([NS]) ([0-9]?[0-9]?[0-9]?\.[0-9]?[0-9]?)([EW]).*MAXIMUM.*\.\.\.([0-9]?[0-9]?[0-9]?) MPH.*PRESENT.*OR ([0-9]?[0-9]?[0-9]?).*AT ([0-9]?[0-9]?[0-9]?) MPH.*MINIMUM CENTRAL PRESSURE\.\.\.([0-9]?[0-9]?[0-9]?[0-9]?) MB.*DISCUSSION AND OUTLOOK\n(?:[-]*\n)(.*)\n.*`)
 var graphicsRegex = regexp.MustCompile(`(?:Tropical (?:Storm|Depression)|Hurricane) (.*) Graphics`)
-
-// PubSubMessage is the payload of a Pub/Sub event. Please refer to the docs for
-// additional information regarding Pub/Sub events.
-type PubSubMessage struct {
-	Data []byte `json:"data"`
-}
-
-// PubSubEntry consumes a Pub/Sub message.
-func PubSubEntry(ctx context.Context, m PubSubMessage) error {
-	log.Println(string(m.Data))
-	ParseFeed()
-	return nil
-}
 
 type StormFeedInfo struct {
 	Name            string    `json:"name,omitempty"`
@@ -65,10 +52,14 @@ func isPublicAdv(adv *gofeed.Item) bool {
 	return publicAdvRegex.MatchString(adv.Title)
 }
 
-func parsePublicAdv(adv *gofeed.Item) (info StormFeedInfo) {
+func parsePublicAdv(adv *gofeed.Item) (info StormFeedInfo, ok bool) {
 	name := publicAdvRegex.ReplaceAllString(adv.Title, "$1")
 	advNumber, _ := strconv.Atoi(publicAdvRegex.ReplaceAllString(adv.Title, "$2"))
 	allMatches := publicAdvRegexOfDoom.FindAllStringSubmatch(adv.Description, -1)
+	if len(allMatches) == 0 || adv.PublishedParsed == nil {
+		log.Printf("skipping %q: advisory text didn't match the expected format", adv.Title)
+		return info, false
+	}
 	matchVars := allMatches[0][1:]
 
 	stormID := matchVars[0]
@@ -147,7 +138,7 @@ func parsePublicAdv(adv *gofeed.Item) (info StormFeedInfo) {
 		Discussion:      discussionText,
 		Raw:             adv.Description,
 	}
-	return info
+	return info, true
 }
 
 func isGraphics(adv *gofeed.Item) bool {
@@ -160,20 +151,25 @@ func parseStormGraphics(adv *gofeed.Item) (name string, links []string) {
 	return name, links
 }
 
-func ParseFeed() {
-	ParseFeedSave(true)
-}
-func ParseFeedSave(doSave bool) {
-	fp := gofeed.NewParser()
-
-	feed, _ := fp.ParseURL("https://www.nhc.noaa.gov/index-at.xml")
+// ParseFeed reads the NHC feed and returns the latest public advisory per storm, with its graphics
+// and source links. It prints what it found.
+func ParseFeed(ctx context.Context) (map[string]StormFeedInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	feed, err := gofeed.NewParser().ParseURLWithContext(FeedURL, ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", FeedURL, err)
+	}
 
 	storms := map[string]StormFeedInfo{}
 	links := map[string][]string{}
 	sources := map[string][]string{}
 	for _, adv := range feed.Items {
 		if isPublicAdv(adv) {
-			stormInfo := parsePublicAdv(adv)
+			stormInfo, ok := parsePublicAdv(adv)
+			if !ok {
+				continue
+			}
 			storms[stormInfo.Name] = stormInfo
 			sources[stormInfo.Name] = append(sources[stormInfo.Name], adv.Link)
 		}
@@ -202,40 +198,7 @@ func ParseFeedSave(doSave bool) {
 
 	out, _ := json.MarshalIndent(storms, "", "  ")
 	fmt.Println(string(out))
-
-	if doSave {
-		for _, storm := range storms {
-			//saveToFirestoreDB(storm)
-			saveToPostgresDB(storm)
-		}
-	}
-}
-
-func saveToFirestoreDB(info StormFeedInfo) {
-	ctx := context.Background()
-
-	projectID, ok := os.LookupEnv("GCP_PROJECT")
-	if !ok {
-		projectID = "godin-324403"
-	}
-
-	client, err := firestore.NewClient(ctx, projectID)
-	if err != nil {
-		log.Fatalf("Failed to create client: %v", err)
-	}
-
-	docId := fmt.Sprintf("%s_%d", info.StormID, info.AdvNumber)
-
-	_, err = client.Collection("storms").Doc(info.StormID).Collection("adv").Doc(strconv.Itoa(info.AdvNumber)).Create(ctx, info)
-	if err != nil {
-		log.Printf("Doc error: %v", err)
-	}
-	_, err = client.Collection("pending").Doc(docId).Create(ctx, info)
-
-	if err != nil {
-		log.Printf("Doc error: %v", err)
-	}
-	_ = client.Close()
+	return storms, nil
 }
 
 type NhcRssWrite struct {
@@ -265,35 +228,23 @@ func (i *StormFeedInfo) toNhcRssTable() (ret NhcRssWrite) {
 	}
 }
 
-type DBConfig struct {
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
-func saveToPostgresDB(info StormFeedInfo) {
-	fi, _ := os.Open("./sql/db.json")
-
-	var conf DBConfig
-	jsonBytes, _ := ioutil.ReadAll(fi)
-
-	_ = json.Unmarshal(jsonBytes, &conf)
-
-	connStr := fmt.Sprintf("postgresql://%s:%s@%s:%d/postgres?sslmode=disable", conf.Username, conf.Password, conf.Host, conf.Port)
-	db, err := sqlx.Connect("postgres", connStr)
-	if err != nil {
-		log.Fatalf("Failed to create client: %v; %s", err, connStr)
+// Save inserts each storm's advisory into odin.nhc_rss as unprocessed. An advisory already there
+// (same storm and number, every hourly run sees it again) is left alone.
+func Save(ctx context.Context, db *sqlx.DB, storms map[string]StormFeedInfo) error {
+	inserted := 0
+	for _, storm := range storms {
+		toWrite := storm.toNhcRssTable()
+		res, err := db.NamedExecContext(ctx, `INSERT INTO odin.nhc_rss (storm_id, adv_num, parsed)
+			VALUES (:storm_id, :adv_num, :parsed)
+			ON CONFLICT (storm_id, adv_num) DO NOTHING`, &toWrite)
+		if err != nil {
+			return fmt.Errorf("save %s advisory %d: %w", toWrite.StormId, toWrite.AdvNum, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			inserted++
+			log.Printf("new advisory: %s #%d", toWrite.StormId, toWrite.AdvNum)
+		}
 	}
-
-	toWrite := info.toNhcRssTable()
-	tx := db.MustBegin()
-	res, err := tx.NamedExec(`INSERT INTO odin.nhc_rss (storm_id, adv_num, parsed) VALUES (:storm_id, :adv_num, :parsed)`, &toWrite)
-	if err != nil {
-		log.Println(err)
-		_ = tx.Rollback()
-	} else {
-		fmt.Println(res)
-		_ = tx.Commit()
-	}
+	log.Printf("%d storm(s) in the feed, %d new advisory(ies)", len(storms), inserted)
+	return nil
 }

@@ -1,24 +1,30 @@
+# Builds www.odinseye.cloud on GitHub Pages. The source is Gitea (git.cliftbar.site/cliftbar/godin),
+# push-mirrored here; Gitea's mirror force-pushes every branch, so Pages deploys from a build artifact
+# (Pages source: "GitHub Actions"), not a gh-pages branch. Custom domain: repo Settings → Pages.
 name: github pages
 
 on:
   push:
-    branches:
-      - main  # Set a branch to deploy
-#  schedule:
-#    - cron: '35 2 * * *'
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pages: write
+  id-token: write
 
-#  pull_request:
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    runs-on: ubuntu-22.04
+  build:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true  # Fetch Hugo themes (true OR recursive)
-          fetch-depth: 0    # Fetch all history for .GitInfo and .Lastmod
+          submodules: true  # Hugo theme
+          fetch-depth: 0    # .GitInfo and .Lastmod
 
       - name: Setup Hugo
         uses: peaceiris/actions-hugo@v3
@@ -31,9 +37,16 @@ jobs:
           HUGO_ENV: production
         run: hugo -s ssg --minify
 
-      - name: Deploy
-        uses: peaceiris/actions-gh-pages@v3
-        if: github.ref == 'refs/heads/main'
+      - uses: actions/upload-pages-artifact@v3
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./ssg/public
+          path: ./ssg/public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
