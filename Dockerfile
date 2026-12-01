@@ -38,6 +38,9 @@ WORKDIR /workspace
 COPY --from=go /out/godin /out/rss ./bin/
 COPY qgis ./qgis
 COPY scripts ./scripts
+# Runs as uid 1000 in the cluster: model output (data/), QGIS's style db and the site checkout are
+# written under /workspace.
+RUN mkdir -p data site-checkout && chown -R 1000:1000 /workspace
 
 # Headless Qt for QGIS (no X server).
 ENV QT_QPA_PLATFORM=offscreen \

@@ -48,6 +48,13 @@ def git_env() -> Dict[str, str]:
     env: Dict[str, str] = dict(os.environ)
     key: str = os.getenv("ODIN_GIT_SSH_KEY", "")
     if key:
+        # ssh refuses a key others can read; Secret mounts are group-readable. Use a private copy.
+        private: Path = Path.home() / ".ssh" / "odin_deploy_key"
+        if not private.exists():
+            private.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private.write_bytes(Path(key).read_bytes())
+            private.chmod(0o600)
+        key = str(private)
         known: str = os.getenv("ODIN_GIT_KNOWN_HOSTS", "")
         hosts: str = f"-o UserKnownHostsFile={known} -o StrictHostKeyChecking=yes" if known else "-o StrictHostKeyChecking=accept-new"
         env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes {hosts}"
