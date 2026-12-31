@@ -65,6 +65,11 @@
                             <label>Point Opacity (%)</label>
                             <input type="number" id="inpt_pointOpacity" min="0" max="100" value="50" onchange="updatePointOpacity()">
                         </fieldset>
+                        <fieldset>
+                            <label for="inpt_minWindMph">Minimum Wind Speed (mph)</label>
+                            <input type="range" id="inpt_minWindMph" min="0" max="200" value="0">
+                            <output id="out_minWindMph" for="inpt_minWindMph">0</output>
+                        </fieldset>
                         <br />
                         <fieldset>
                             <button type="button" onClick="extrapolateTrack()" id="btn_extrapolateTrack">
@@ -99,6 +104,7 @@
             </div>
 
             <script src="/js/stormCalc.js"></script>
+            <script src="/js/windSpeedFilter.js"></script>
         </main>
         <div class="_fa7cdd4c68507744" data-zone="f12b621037c14fabbf0dc347f3a10beb" style="width:970px;height:250px;display: inline-block;margin: 0 auto"></div>
     </body>

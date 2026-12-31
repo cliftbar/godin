@@ -11,5 +11,6 @@ draft: false
 - Double-click the map to set the landfall point
 - Track must be created before the animation will run
 - Point size and opacity only affects the static layer from "Calculate"
+- Drag Minimum Wind Speed to hide wind points below the selected speed in both the static map and the animation. Set it to 0 to show all available points. The track stays visible.
 
 {{< importPartial "mapping_partial.html" >}}
