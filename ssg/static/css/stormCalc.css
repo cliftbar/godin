@@ -32,6 +32,19 @@ fieldset input {
     width: 80px;
 }
 
+#inpt_minWindMph {
+    width: 12rem;
+    max-width: 100%;
+    vertical-align: middle;
+}
+
+#out_minWindMph {
+    display: inline-block;
+    min-width: 3ch;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
 .legend {
     background-color: #fff;
     border-radius: 3px;
